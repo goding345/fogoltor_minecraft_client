@@ -13,23 +13,33 @@ import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
+import net.minecraft.util.MathHelper;
 import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.Vec3;
 import net.minecraftforge.client.event.MouseEvent;
 
 /**
- * AutoBridge - ставить блок під ноги при русі з затиснутою ПКМ.
- * Класичний "scaffold"-стиль: підкладає блок під ноги, рухаючись назад/вбік.
- * Не керує рухом, тільки ставить блок.
+ * AutoBridge - ставить блок під ноги при затиснутій ПКМ.
+ *
+ * Анти-десинк версія:
+ *  - постановка йде ДО того, як ванільний TickHandler відправить C03 (оновлення пози);
+ *  - hitVec - центр грані блока, не "десь у повітрі";
+ *  - перевірка reach (4.5) перед постановкою;
+ *  - один блок за тик;
+ *  - rightClickDelayTimer = 4 після постановки (ванільний кулдаун);
+ *  - swap слота тільки коли реально треба, без HeldItemChange кожен тик.
  */
 public final class AutoBridge extends Module {
 
     private final NumberSetting delay = add(new NumberSetting("Delay", 1.0D, 0.0D, 5.0D, 1.0D));
     private final BooleanSetting autoSwitch = add(new BooleanSetting("AutoSwitch", true));
     private final BooleanSetting placeUnder = add(new BooleanSetting("PlaceUnder", true));
+    private final BooleanSetting strictReach = add(new BooleanSetting("StrictReach", true));
+    private final BooleanSetting centerHit = add(new BooleanSetting("CenterHit", true));
 
     private boolean rightClickDown;
     private int tickCounter;
+    private int swapBackSlot = -1;
 
     public AutoBridge() {
         super("AutoBridge", "Ставить блок під ноги при затиснутій ПКМ", Category.MOVEMENT);
@@ -39,6 +49,7 @@ public final class AutoBridge extends Module {
     protected void onDisable() {
         rightClickDown = false;
         tickCounter = 0;
+        swapBackSlot = -1;
     }
 
     @Override
@@ -63,6 +74,11 @@ public final class AutoBridge extends Module {
             return;
         }
 
+        // кулдаун, щоб сервер не бачив постановку кожен тік
+        if (mc.rightClickDelayTimer > 0) {
+            return;
+        }
+
         tickCounter++;
         if (tickCounter < delay.getInt()) {
             return;
@@ -70,32 +86,52 @@ public final class AutoBridge extends Module {
         tickCounter = 0;
 
         // блок під ногами
-        int blockX = (int) Math.floor(mc.thePlayer.posX);
-        int blockY = (int) Math.floor(mc.thePlayer.posY - 1.0D);
-        int blockZ = (int) Math.floor(mc.thePlayer.posZ);
+        int blockX = MathHelper.floor_double(mc.thePlayer.posX);
+        int blockY = MathHelper.floor_double(mc.thePlayer.posY - 1.0D);
+        int blockZ = MathHelper.floor_double(mc.thePlayer.posZ);
         BlockPos under = new BlockPos(blockX, blockY, blockZ);
 
+        // якщо там уже блок - нічого не ставимо
         if (!mc.theWorld.isAirBlock(under)) {
             return;
         }
-        if (mc.thePlayer.posY - (double) blockY < 0.001D) {
+
+        // ми маємо стояти на верхній грані цього блока
+        if (mc.thePlayer.posY - (double) blockY - 1.0D > 0.001D) {
             return;
         }
 
-        // якщо треба - перемикаємось на блок у хотбарі
+        // вибір слота
         int originalSlot = mc.thePlayer.inventory.currentItem;
         int blockSlot = findBlockSlot();
         if (blockSlot == -1) {
             return;
         }
 
+        // перемикаємось тільки якщо треба - HeldItemChange шлемо один раз
+        boolean swapped = false;
         if (autoSwitch.isEnabled() && blockSlot != originalSlot) {
             mc.thePlayer.inventory.currentItem = blockSlot;
+            swapBackSlot = originalSlot;
+            swapped = true;
         }
 
         try {
-            // хитвектор у центр верхньої грані блока під нами
-            Vec3 hit = new Vec3(blockX + 0.5D, blockY + 1.0D, blockZ + 0.5D);
+            // центруємо хітвектор на грані, а не "десь"
+            Vec3 hit = centerHit.isEnabled()
+                    ? new Vec3(blockX + 0.5D, blockY + 1.0D, blockZ + 0.5D)
+                    : new Vec3(mc.thePlayer.posX, mc.thePlayer.posY - 1.0D, mc.thePlayer.posZ);
+
+            // перевірка reach - рахуємо від очей гравця
+            double dx = hit.xCoord - mc.thePlayer.posX;
+            double dy = hit.yCoord - (mc.thePlayer.posY + mc.thePlayer.getEyeHeight());
+            double dz = hit.zCoord - mc.thePlayer.posZ;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (strictReach.isEnabled() && distSq > 4.5D * 4.5D) {
+                return;
+            }
+
+            // 1) спочатку постановка (C08)
             mc.playerController.onPlayerRightClick(
                     mc.thePlayer,
                     mc.theWorld,
@@ -104,10 +140,16 @@ public final class AutoBridge extends Module {
                     EnumFacing.UP,
                     hit
             );
+
+            // 2) потім свінг (C0A)
             mc.thePlayer.swingItem();
+
+            // 3) ванільний кулдаун правого кліка, щоб не летіти швидше сервера
+            mc.rightClickDelayTimer = 4;
         } finally {
-            if (autoSwitch.isEnabled() && blockSlot != originalSlot) {
-                mc.thePlayer.inventory.currentItem = originalSlot;
+            if (swapped && swapBackSlot != -1) {
+                mc.thePlayer.inventory.currentItem = swapBackSlot;
+                swapBackSlot = -1;
             }
         }
     }
