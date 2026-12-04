@@ -1,9 +1,13 @@
+// language: Java 8, file: src/main/java/com/fogoltor/module/ModuleManager.java
+// target: Minecraft Forge 1.8.9
 package com.fogoltor.module;
 
 import com.fogoltor.modules.combat.ComboCounterModule;
 import com.fogoltor.modules.combat.CpsCounterModule;
+import com.fogoltor.modules.combat.KillAura;
 import com.fogoltor.modules.misc.ChatTimestampsModule;
 import com.fogoltor.modules.misc.ServerInfoModule;
+import com.fogoltor.modules.movement.AutoBridge;
 import com.fogoltor.modules.movement.FallDistanceModule;
 import com.fogoltor.modules.movement.SpeedDisplayModule;
 import com.fogoltor.modules.player.ArmorStatusModule;
@@ -37,9 +41,11 @@ public final class ModuleManager {
         // Combat
         register(new ComboCounterModule());
         register(new CpsCounterModule());
+        register(new KillAura());
         // Movement
         register(new SpeedDisplayModule());
         register(new FallDistanceModule());
+        register(new AutoBridge());
         // Player
         register(new CoordinatesModule());
         register(new ArmorStatusModule());
