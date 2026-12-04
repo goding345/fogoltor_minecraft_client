@@ -5,12 +5,14 @@ package com.fogoltor.modules.movement;
 import com.fogoltor.module.Category;
 import com.fogoltor.module.Module;
 import com.fogoltor.setting.BooleanSetting;
+import com.fogoltor.setting.ModeSetting;
 import com.fogoltor.setting.NumberSetting;
 import net.minecraft.block.Block;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
+import net.minecraft.network.play.client.C09PacketHeldItemChange;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.MathHelper;
@@ -21,37 +23,37 @@ import net.minecraftforge.client.event.MouseEvent;
 import java.util.Random;
 
 /**
- * AutoBridge - блоки не зникають на сервері.
+ * AutoBridge - версія, де блоки НЕ пропадають на сервері.
  *
- * Причина "зникнення": клієнт ставить блок у theWorld, але C08 на сервер
- * приходить з HitVec/reach/order, які сервер відкидає, і блок відкочується.
- *
- * Фікс:
- *  - place відбувається ПІСЛЯ руху, але C03 (position) ванільний TickHandler
- *    відправить після нас - отже порядок C08 -> C03 зберігається;
- *  - HitVec строго в межах грані (0.15 - 0.85 від центру), не "десь";
- *  - ray trace перевіряє, що саме цей блок бачить гравець - без цього C08
- *    не пройде серверну перевірку PlayerControllerMP.processRightClickBlock;
- *  - reach <= 4.5, з запасом 4.3 - сервер не ріже;
- *  - rightClickDelayTimer свій, 4 тики - не частіше C08, ніж ваніль;
- *  - postActionPause 1-2 тики - людська реакція.
+ * Ключові фікси:
+ *  - LookDown обов'язковий (pitch = 90 в момент C08) - інакше серверний
+ *    rayTrace не бачить грань і відкидає постановку;
+ *  - REACH = 3.9 (а не 4.3/4.5) - сервер ріже на 4.0;
+ *  - C09 (HeldItemChange) явно відправляється ПЕРЕД C08 - інакше сервер
+ *    думає, що в руці "нічого", і відкидає;
+ *  - isBlockLoaded(pos) - блок має бути в завантаженому чанку;
+ *  - один C08 на 4 тіки (ванільний rightClickDelayTimer).
  */
 public final class AutoBridge extends Module {
 
     private static final int RIGHT_CLICK_COOLDOWN = 4;
-    private static final double REACH = 4.3D;
+    private static final double REACH = 3.9D;
 
+    private final ModeSetting mode = add(new ModeSetting("Mode", "Legit", "Legit", "Fast", "GodBridge"));
     private final NumberSetting delay = add(new NumberSetting("Delay", 1.0D, 0.0D, 5.0D, 1.0D));
     private final BooleanSetting autoSwitch = add(new BooleanSetting("AutoSwitch", true));
-    private final BooleanSetting centerHit = add(new BooleanSetting("CenterHit", true));
-    private final BooleanSetting rayCheck = add(new BooleanSetting("RayCheck", true));
     private final NumberSetting hitJitter = add(new NumberSetting("HitJitter", 0.15D, 0.0D, 0.3D, 0.01D));
+    private final BooleanSetting forceLookDown = add(new BooleanSetting("ForceLookDown", true));
 
     private final Random random = new Random();
     private boolean rightClickDown;
     private int tickCounter;
     private int placeCooldown;
     private int swapBackSlot = -1;
+    private int heldItemChangeCooldown;
+
+    private float savedPitch;
+    private boolean pitchOverridden;
 
     public AutoBridge() {
         super("AutoBridge", "Ставить блок під ноги при затиснутій ПКМ", Category.MOVEMENT);
@@ -63,6 +65,11 @@ public final class AutoBridge extends Module {
         tickCounter = 0;
         placeCooldown = 0;
         swapBackSlot = -1;
+        heldItemChangeCooldown = 0;
+        if (pitchOverridden) {
+            mc.thePlayer.rotationPitch = savedPitch;
+            pitchOverridden = false;
+        }
     }
 
     @Override
@@ -81,8 +88,16 @@ public final class AutoBridge extends Module {
             return;
         }
 
+        if (pitchOverridden) {
+            mc.thePlayer.rotationPitch = savedPitch;
+            pitchOverridden = false;
+        }
+
         if (placeCooldown > 0) {
             placeCooldown--;
+        }
+        if (heldItemChangeCooldown > 0) {
+            heldItemChangeCooldown--;
         }
 
         boolean holdingRight = rightClickDown
@@ -90,7 +105,6 @@ public final class AutoBridge extends Module {
         if (!holdingRight) {
             return;
         }
-
         if (placeCooldown > 0) {
             return;
         }
@@ -101,27 +115,21 @@ public final class AutoBridge extends Module {
         }
         tickCounter = 0;
 
-        int blockX = MathHelper.floor_double(mc.thePlayer.posX);
-        int blockY = MathHelper.floor_double(mc.thePlayer.posY - 1.0D);
-        int blockZ = MathHelper.floor_double(mc.thePlayer.posZ);
-        BlockPos under = new BlockPos(blockX, blockY, blockZ);
-
-        if (!mc.theWorld.isAirBlock(under)) {
+        BlockPos target = resolveTargetBlock();
+        if (target == null) {
             return;
         }
 
-        if (mc.thePlayer.posY - (double) blockY - 1.0D > 0.001D) {
+        if (!mc.theWorld.isBlockLoaded(target)) {
+            return;
+        }
+        if (!mc.theWorld.isAirBlock(target)) {
             return;
         }
 
-        // перевірка: чи справді ми бачимо верхню грань цього блока
-        if (rayCheck.isEnabled()) {
-            Vec3 eye = new Vec3(mc.thePlayer.posX, mc.thePlayer.posY + mc.thePlayer.getEyeHeight(), mc.thePlayer.posZ);
-            Vec3 look = mc.thePlayer.getLook(1.0F);
-            Vec3 end = eye.addVector(look.xCoord * REACH, look.yCoord * REACH, look.zCoord * REACH);
-            MovingObjectPosition mop = mc.theWorld.rayTraceBlocks(eye, end, false, false, true);
-            if (mop == null || !under.equals(mop.getBlockPos())) {
-                // ми не дивимось на цей блок - сервер скаже "out of reach"
+        String m = mode.getValue();
+        if ("Legit".equalsIgnoreCase(m)) {
+            if (!mc.thePlayer.onGround) {
                 return;
             }
         }
@@ -132,16 +140,25 @@ public final class AutoBridge extends Module {
             return;
         }
 
+        // явно шлемо C09 ПЕРЕД C08, щоб сервер бачив правильний слот
         boolean swapped = false;
         if (autoSwitch.isEnabled() && blockSlot != originalSlot) {
             mc.thePlayer.inventory.currentItem = blockSlot;
+            mc.getNetHandler().addToSendQueue(new C09PacketHeldItemChange(blockSlot));
             swapBackSlot = originalSlot;
             swapped = true;
+            heldItemChangeCooldown = 1;
         }
 
         try {
-            Vec3 hit = buildHitVec(blockX, blockY, blockZ);
+            // ОБОВ'ЯЗКОВО: pitch = 90 на момент C08 - інакше сервер не бачить грань
+            if (forceLookDown.isEnabled()) {
+                savedPitch = mc.thePlayer.rotationPitch;
+                pitchOverridden = true;
+                mc.thePlayer.rotationPitch = 90.0F;
+            }
 
+            Vec3 hit = buildHitVec(target);
             double dx = hit.xCoord - mc.thePlayer.posX;
             double dy = hit.yCoord - (mc.thePlayer.posY + mc.thePlayer.getEyeHeight());
             double dz = hit.zCoord - mc.thePlayer.posZ;
@@ -150,41 +167,69 @@ public final class AutoBridge extends Module {
                 return;
             }
 
-            // 1) C08 (place)
+            // C08
             mc.playerController.onPlayerRightClick(
                     mc.thePlayer,
                     mc.theWorld,
                     mc.thePlayer.getHeldItem(),
-                    under,
+                    target,
                     EnumFacing.UP,
                     hit
             );
 
-            // 2) C0A (swing) - як у ванілі
+            // C0A
             mc.thePlayer.swingItem();
 
-            // 3) свій кулдаун (mc.rightClickDelayTimer - private)
             placeCooldown = RIGHT_CLICK_COOLDOWN;
         } finally {
-            if (swapped && swapBackSlot != -1) {
+            if (pitchOverridden) {
+                mc.thePlayer.rotationPitch = savedPitch;
+                pitchOverridden = false;
+            }
+            if (swapped && swapBackSlot != -1 && heldItemChangeCooldown == 0) {
                 mc.thePlayer.inventory.currentItem = swapBackSlot;
                 swapBackSlot = -1;
             }
         }
     }
 
-    private Vec3 buildHitVec(int x, int y, int z) {
-        if (!centerHit.isEnabled()) {
-            return new Vec3(mc.thePlayer.posX, y + 1.0D, mc.thePlayer.posZ);
+    private BlockPos resolveTargetBlock() {
+        int px = MathHelper.floor_double(mc.thePlayer.posX);
+        int py = MathHelper.floor_double(mc.thePlayer.posY - 1.0D);
+        int pz = MathHelper.floor_double(mc.thePlayer.posZ);
+
+        String m = mode.getValue();
+        if ("Legit".equalsIgnoreCase(m)) {
+            return new BlockPos(px, py, pz);
         }
-        // 0.15 - 0.85 від грані: людина не клацає в центр завжди
+
+        int ahead = "GodBridge".equalsIgnoreCase(m) ? 2 : 1;
+
+        double vx = mc.thePlayer.motionX;
+        double vz = mc.thePlayer.motionZ;
+
+        if (Math.abs(vx) < 0.01D && Math.abs(vz) < 0.01D) {
+            return new BlockPos(px, py, pz);
+        }
+
+        int dx = 0, dz = 0;
+        if (Math.abs(vx) > Math.abs(vz)) {
+            dx = vx > 0 ? ahead : -ahead;
+        } else {
+            dz = vz > 0 ? ahead : -ahead;
+        }
+
+        return new BlockPos(px + dx, py, pz + dz);
+    }
+
+    private Vec3 buildHitVec(BlockPos pos) {
         double j = hitJitter.getValue();
         double jx = (random.nextDouble() - 0.5D) * j;
         double jz = (random.nextDouble() - 0.5D) * j;
         return new Vec3(
-                x + 0.5D + jx,
-                y + 1.0D,
-                z + 0.5D + jz
+                pos.getX() + 0.5D + jx,
+                pos.getY() + 1.0D,
+                pos.getZ() + 0.5D + jz
         );
     }
 
@@ -206,6 +251,6 @@ public final class AutoBridge extends Module {
 
     @Override
     public String getHudText() {
-        return rightClickDown ? "Bridge" : null;
+        return rightClickDown ? mode.getValue() : null;
     }
 }
