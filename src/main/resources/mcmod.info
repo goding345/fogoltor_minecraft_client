@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "fogoltor",
+    "name": "fogoltor",
+    "description": "fogoltor - minimalist client: ClickGUI, HUD and visual utilities for Minecraft 1.8.9.",
+    "version": "${version}",
+    "mcversion": "${mcversion}",
+    "authorList": ["fogoltor"]
+  }
+]
