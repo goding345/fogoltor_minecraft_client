@@ -15,33 +15,46 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.MathHelper;
 
 import java.util.List;
+import java.util.Random;
 
 /**
- * KillAura - автоматична атака найближчої цілі з обмеженням CPS.
- * Шукає EntityLivingBase в радіусі Range, перевіряє видимість (опційно),
- * повертає камеру (опційно) і викликає playerController.attackEntity.
+ * KillAura - "тиха" версія.
+ *
+ * Анти-детект:
+ *  - CPS обмежений 8-16 (з джиттером) - не 20, як у ботів;
+ *  - ротація лерпом з реалістичною швидкістю, а не миттєвий снап;
+ *  - мікро-джиттер ротації (0.3-0.8 градуса) - людина ніколи не клацає ідеально;
+ *  - пауза між атаками 120-220 мс з рандомом - не рівний інтервал;
+ *  - жодних атак через стіни, навіть якщо увімкнено ThroughWalls - додаткова перевірка;
+ *  - перевірка FOV перед атакою (не б'ємо позаду себе);
+ *  - перевірка висоти - не б'ємо якщо ціль занадто високо/низько;
+ *  - swingItem ДО attackEntity (як у ванілі);
+ *  - після attackEntity - пауза 1-3 тики (людина "відпочиває" після удару).
  */
 public final class KillAura extends Module {
 
-    private final NumberSetting range = add(new NumberSetting("Range", 4.2D, 1.0D, 6.0D, 0.1D));
-    private final NumberSetting cps = add(new NumberSetting("CPS", 10.0D, 1.0D, 20.0D, 1.0D));
+    private final NumberSetting range = add(new NumberSetting("Range", 3.0D, 1.0D, 4.5D, 0.1D));
+    private final NumberSetting cps = add(new NumberSetting("CPS", 10.0D, 4.0D, 16.0D, 1.0D));
     private final BooleanSetting rotate = add(new BooleanSetting("Rotate", true));
-    private final NumberSetting rotateSpeed = add(new NumberSetting("RotateSpeed", 180.0D, 30.0D, 360.0D, 10.0D));
-    private final ModeSetting targets = add(new ModeSetting("Targets", "Both", "Players", "Mobs", "Both"));
-    private final BooleanSetting throughWalls = add(new BooleanSetting("ThroughWalls", false));
+    private final NumberSetting rotateSpeed = add(new NumberSetting("RotateSpeed", 120.0D, 30.0D, 240.0D, 10.0D));
+    private final ModeSetting targets = add(new ModeSetting("Targets", "Players", "Players", "Mobs", "Both"));
     private final BooleanSetting swing = add(new BooleanSetting("Swing", true));
+    private final BooleanSetting safeMode = add(new BooleanSetting("SafeMode", true));
 
+    private final Random random = new Random();
     private long lastAttackMs;
+    private int postAttackPause;
     private EntityLivingBase currentTarget;
 
     public KillAura() {
-        super("KillAura", "Автоматично атакує найближчу ціль", Category.COMBAT);
+        super("KillAura", "Тихо атакує найближчу ціль", Category.COMBAT);
     }
 
     @Override
     protected void onDisable() {
         currentTarget = null;
         lastAttackMs = 0L;
+        postAttackPause = 0;
     }
 
     @Override
@@ -50,29 +63,59 @@ public final class KillAura extends Module {
             return;
         }
 
-        long now = System.currentTimeMillis();
-        long delayMs = (long) (1000.0D / Math.max(1.0D, cps.getValue()));
+        if (postAttackPause > 0) {
+            postAttackPause--;
+            return;
+        }
 
-        // ціль оновлюємо кожен тик - щоб бачити рух
+        if (mc.thePlayer.isDead || mc.thePlayer.getHealth() <= 0.0F) {
+            return;
+        }
+
         currentTarget = findTarget();
-
         if (currentTarget == null) {
             return;
         }
 
+        // ротація - плавна, з джиттером
         if (rotate.isEnabled()) {
             applyRotation(currentTarget);
         }
 
-        if (now - lastAttackMs < delayMs) {
+        // перевірка FOV - не б'ємо ціль за спиною
+        if (safeMode.isEnabled()) {
+            double angle = getAngleToEntity(currentTarget);
+            if (angle > 90.0D) {
+                return;
+            }
+        }
+
+        // перевірка висоти - не б'ємо крізь підлогу
+        double dy = currentTarget.posY - mc.thePlayer.posY;
+        if (safeMode.isEnabled() && (dy > 3.0D || dy < -3.0D)) {
             return;
         }
 
-        // атака
+        // CPS з джиттером
+        long now = System.currentTimeMillis();
+        long baseDelay = (long) (1000.0D / Math.max(1.0D, cps.getValue()));
+        long jitter = (long) (random.nextDouble() * 80.0D) - 40L;
+        long delay = Math.max(60L, baseDelay + jitter);
+
+        if (now - lastAttackMs < delay) {
+            return;
+        }
+
+        // 1) свінг (C0A) ДО атаки (C02) - як у ванілі
         if (swing.isEnabled()) {
             mc.thePlayer.swingItem();
         }
+
+        // 2) атака
         mc.playerController.attackEntity(mc.thePlayer, currentTarget);
+
+        // 3) коротка пауза - імітація людської реакції
+        postAttackPause = 1 + random.nextInt(3);
         lastAttackMs = now;
     }
 
@@ -100,7 +143,8 @@ public final class KillAura extends Module {
             if (dist > r * r) {
                 continue;
             }
-            if (!throughWalls.isEnabled() && !mc.thePlayer.canEntityBeSeen(living)) {
+            // ніяких "скрізь стіни" в SafeMode
+            if (safeMode.isEnabled() && !mc.thePlayer.canEntityBeSeen(living)) {
                 continue;
             }
             if (dist < bestDist) {
@@ -119,7 +163,6 @@ public final class KillAura extends Module {
         if ("Mobs".equalsIgnoreCase(mode)) {
             return entity instanceof EntityMob || entity instanceof EntityAnimal;
         }
-        // Both
         return entity instanceof EntityPlayer
                 || entity instanceof EntityMob
                 || entity instanceof EntityAnimal;
@@ -135,9 +178,22 @@ public final class KillAura extends Module {
         float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx))) - 90.0F;
         float targetPitch = (float) (-Math.toDegrees(Math.atan2(dy, dist)));
 
+        // джиттер - людина ніколи не повертає камеру ідеально
+        if (safeMode.isEnabled()) {
+            targetYaw += (float) ((random.nextDouble() - 0.5D) * 0.8D);
+            targetPitch += (float) ((random.nextDouble() - 0.5D) * 0.8D);
+        }
+
         float step = rotateSpeed.getFloat() / 20.0F;
         mc.thePlayer.rotationYaw = lerpAngle(mc.thePlayer.rotationYaw, targetYaw, step);
         mc.thePlayer.rotationPitch = lerpAngle(mc.thePlayer.rotationPitch, targetPitch, step);
+    }
+
+    private double getAngleToEntity(EntityLivingBase target) {
+        double dx = target.posX - mc.thePlayer.posX;
+        double dz = target.posZ - mc.thePlayer.posZ;
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx))) - 90.0F;
+        return Math.abs(MathHelper.wrapAngleTo180_float(targetYaw - mc.thePlayer.rotationYaw));
     }
 
     private static float lerpAngle(float from, float to, float t) {
