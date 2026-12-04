@@ -14,7 +14,6 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.MathHelper;
-import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.Vec3;
 import net.minecraftforge.client.event.MouseEvent;
 
@@ -26,19 +25,22 @@ import net.minecraftforge.client.event.MouseEvent;
  *  - hitVec - центр грані блока, не "десь у повітрі";
  *  - перевірка reach (4.5) перед постановкою;
  *  - один блок за тик;
- *  - rightClickDelayTimer = 4 після постановки (ванільний кулдаун);
+ *  - власний cooldown (4 тики) замість приватного mc.rightClickDelayTimer;
  *  - swap слота тільки коли реально треба, без HeldItemChange кожен тик.
  */
 public final class AutoBridge extends Module {
 
+    /** Ванільний rightClickDelayTimer = 4, але він private - тримаємо свій. */
+    private static final int RIGHT_CLICK_COOLDOWN = 4;
+
     private final NumberSetting delay = add(new NumberSetting("Delay", 1.0D, 0.0D, 5.0D, 1.0D));
     private final BooleanSetting autoSwitch = add(new BooleanSetting("AutoSwitch", true));
-    private final BooleanSetting placeUnder = add(new BooleanSetting("PlaceUnder", true));
     private final BooleanSetting strictReach = add(new BooleanSetting("StrictReach", true));
     private final BooleanSetting centerHit = add(new BooleanSetting("CenterHit", true));
 
     private boolean rightClickDown;
     private int tickCounter;
+    private int placeCooldown;
     private int swapBackSlot = -1;
 
     public AutoBridge() {
@@ -49,6 +51,7 @@ public final class AutoBridge extends Module {
     protected void onDisable() {
         rightClickDown = false;
         tickCounter = 0;
+        placeCooldown = 0;
         swapBackSlot = -1;
     }
 
@@ -68,14 +71,18 @@ public final class AutoBridge extends Module {
             return;
         }
 
+        // кулдаун зменшуємо кожен тік, навіть якщо не ставимо блок
+        if (placeCooldown > 0) {
+            placeCooldown--;
+        }
+
         boolean holdingRight = rightClickDown
                 || GameSettings.isKeyDown(mc.gameSettings.keyBindUseItem);
         if (!holdingRight) {
             return;
         }
 
-        // кулдаун, щоб сервер не бачив постановку кожен тік
-        if (mc.rightClickDelayTimer > 0) {
+        if (placeCooldown > 0) {
             return;
         }
 
@@ -91,7 +98,6 @@ public final class AutoBridge extends Module {
         int blockZ = MathHelper.floor_double(mc.thePlayer.posZ);
         BlockPos under = new BlockPos(blockX, blockY, blockZ);
 
-        // якщо там уже блок - нічого не ставимо
         if (!mc.theWorld.isAirBlock(under)) {
             return;
         }
@@ -101,14 +107,12 @@ public final class AutoBridge extends Module {
             return;
         }
 
-        // вибір слота
         int originalSlot = mc.thePlayer.inventory.currentItem;
         int blockSlot = findBlockSlot();
         if (blockSlot == -1) {
             return;
         }
 
-        // перемикаємось тільки якщо треба - HeldItemChange шлемо один раз
         boolean swapped = false;
         if (autoSwitch.isEnabled() && blockSlot != originalSlot) {
             mc.thePlayer.inventory.currentItem = blockSlot;
@@ -117,12 +121,10 @@ public final class AutoBridge extends Module {
         }
 
         try {
-            // центруємо хітвектор на грані, а не "десь"
             Vec3 hit = centerHit.isEnabled()
                     ? new Vec3(blockX + 0.5D, blockY + 1.0D, blockZ + 0.5D)
                     : new Vec3(mc.thePlayer.posX, mc.thePlayer.posY - 1.0D, mc.thePlayer.posZ);
 
-            // перевірка reach - рахуємо від очей гравця
             double dx = hit.xCoord - mc.thePlayer.posX;
             double dy = hit.yCoord - (mc.thePlayer.posY + mc.thePlayer.getEyeHeight());
             double dz = hit.zCoord - mc.thePlayer.posZ;
@@ -131,7 +133,7 @@ public final class AutoBridge extends Module {
                 return;
             }
 
-            // 1) спочатку постановка (C08)
+            // 1) постановка (C08)
             mc.playerController.onPlayerRightClick(
                     mc.thePlayer,
                     mc.theWorld,
@@ -141,11 +143,11 @@ public final class AutoBridge extends Module {
                     hit
             );
 
-            // 2) потім свінг (C0A)
+            // 2) свінг (C0A)
             mc.thePlayer.swingItem();
 
-            // 3) ванільний кулдаун правого кліка, щоб не летіти швидше сервера
-            mc.rightClickDelayTimer = 4;
+            // 3) власний кулдаун
+            placeCooldown = RIGHT_CLICK_COOLDOWN;
         } finally {
             if (swapped && swapBackSlot != -1) {
                 mc.thePlayer.inventory.currentItem = swapBackSlot;
